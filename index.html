@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kaien’s SRT Maker</title>
+<style>
+:root{--bg:#eef0f6;--fg:#171a2b;--card:#fff;--line:#c9cde0;--accent:#3d3bd6;--on:#fff;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#141626;--fg:#eceefa;--card:#1e2136;--line:#3a3e5c;--accent:#ffd84a;--on:#171a2b;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;padding:24px}
+main{max-width:640px;margin:auto}
+h1{font-size:2.4rem;line-height:1.1;margin:24px 0 8px}
+#drop{display:block;border:2px dashed var(--line);background:var(--card);border-radius:12px;padding:32px;text-align:center;cursor:pointer;margin:24px 0 12px;overflow-wrap:anywhere}
+#drop.over,#drop:focus-within{border-color:var(--accent)}
+.row{display:flex;gap:12px;flex-wrap:wrap}
+select,button,textarea{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 14px}
+button{background:var(--accent);color:var(--on);border:0;font-weight:700;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+textarea{width:100%;height:320px;margin:8px 0 12px}
+</style>
+</head>
+<body>
+<main>
+<h1>Audio in, subtitles out</h1>
+<p>Free MP3 to SRT. Your audio stays on your device.</p>
+<label id="drop"><span id="name">Drop an audio file here, or click to choose</span>
+<input id="file" type="file" accept="audio/*,.mp3" style="position:absolute;opacity:0;width:1px"></label>
+<div class="row">
+<select id="lang" aria-label="Spoken language">
+<option value="tagalog">Tagalog / Taglish</option><option value="english">English</option>
+<option value="japanese">Japanese</option><option value="korean">Korean</option><option value="spanish">Spanish</option>
+</select>
+<select id="model" aria-label="Accuracy">
+<option value="Xenova/whisper-tiny">Fastest</option>
+<option value="Xenova/whisper-base" selected>Balanced</option>
+<option value="Xenova/whisper-small">Most accurate (slow)</option>
+</select>
+<button id="go" disabled>Make SRT</button>
+</div>
+<p id="status" role="status"></p>
+<div id="result" hidden>
+<textarea id="srt" aria-label="SRT text, editable"></textarea>
+<button id="save">Download SRT</button>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let file,worker,timer;
+
+const code=`
+import {pipeline} from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5';
+let asr,loaded;
+onmessage=async({data})=>{
+  try{
+    if(loaded!==data.model){
+      asr=await pipeline('automatic-speech-recognition',data.model,{dtype:'q8',
+        progress_callback:p=>p.status==='progress'&&postMessage({status:'Downloading model: '+Math.round(p.progress)+'%'})});
+      loaded=data.model;
+    }
+    postMessage({transcribing:true});
+    const out=await asr(data.audio,{language:data.language,task:'transcribe',
+      return_timestamps:true,chunk_length_s:30,stride_length_s:5});
+    postMessage({chunks:out.chunks});
+  }catch(e){postMessage({error:e.message})}
+};`;
+
+function pick(f){
+  if(!f)return;
+  file=f;$('name').textContent=f.name;$('go').disabled=false;
+}
+$('file').onchange=e=>pick(e.target.files[0]);
+$('drop').ondragover=e=>{e.preventDefault();$('drop').classList.add('over')};
+$('drop').ondragleave=()=>$('drop').classList.remove('over');
+$('drop').ondrop=e=>{e.preventDefault();$('drop').classList.remove('over');if(!$('go').textContent.startsWith('Working'))pick(e.dataTransfer.files[0])};
+
+const time=s=>{
+  const ms=Math.round(s*1000),p=(n,l=2)=>String(n).padStart(l,'0');
+  return `${p(Math.floor(ms/3600000))}:${p(Math.floor(ms/60000)%60)}:${p(Math.floor(ms/1000)%60)},${p(ms%1000,3)}`;
+};
+function done(msg){
+  clearInterval(timer);$('status').textContent=msg;
+  $('go').disabled=false;$('go').textContent='Make SRT';
+}
+
+$('go').onclick=async()=>{
+  $('go').disabled=true;$('go').textContent='Working…';$('result').hidden=true;
+  $('status').textContent='Reading audio…';
+  let step='read the audio file';
+  try{
+    const ctx=new AudioContext({sampleRate:16000});
+    const buf=await ctx.decodeAudioData(await file.arrayBuffer());
+    ctx.close();
+    const audio=new Float32Array(buf.length);
+    for(let c=0;c<buf.numberOfChannels;c++)
+      buf.getChannelData(c).forEach((v,i)=>audio[i]+=v/buf.numberOfChannels);
+    step='start the transcriber';
+    if(!worker){
+      worker=new Worker(URL.createObjectURL(new Blob([code],{type:'text/javascript'})),{type:'module'});
+      worker.onerror=()=>{worker=null;done('Couldn’t load the transcriber. Check your internet and try again.')};
+    }
+    worker.onmessage=({data})=>{
+      if(data.status)$('status').textContent=data.status;
+      if(data.transcribing){
+        const start=Date.now();
+        timer=setInterval(()=>$('status').textContent=`Transcribing… ${Math.round((Date.now()-start)/1000)}s. Keep this tab open.`,1000);
+      }
+      if(data.error)done('Transcription failed: '+data.error);
+      if(data.chunks){
+        $('srt').value=data.chunks.filter(c=>c.text.trim()).map((c,i)=>{
+          const [a,b]=c.timestamp;
+          return `${i+1}\n${time(a)} --> ${time(b??Math.min(a+5,buf.duration))}\n${c.text.trim()}\n`;
+        }).join('\n');
+        $('result').hidden=false;
+        done('Done. Check the text before you download.');
+      }
+    };
+    worker.postMessage({audio,model:$('model').value,language:$('lang').value},[audio.buffer]);
+  }catch(e){done(`Couldn’t ${step}. ${e.name}: ${e.message}`)}
+};
+
+$('save').onclick=()=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([$('srt').value],{type:'text/plain'}));
+  a.download=file.name.replace(/\.[^.]+$/,'')+'.srt';
+  a.click();
+};
+</script>
+</body>
+</html>
